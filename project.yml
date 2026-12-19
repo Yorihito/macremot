@@ -1,0 +1,76 @@
+name: MacRemote
+options:
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+settings:
+  SWIFT_VERSION: "5.0"
+  MARKETING_VERSION: "1.0"
+  CURRENT_PROJECT_VERSION: 1
+  CODE_SIGN_STYLE: Automatic
+packages:
+  RemoteCore:
+    path: .
+targets:
+  RemoteMac:
+    type: application
+    platform: macOS
+    sources: [Mac]
+    dependencies:
+      - package: RemoteCore
+      - target: Player
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: jp.macremote.host
+      ENABLE_HARDENED_RUNTIME: YES
+    entitlements:
+      path: Mac/Host.entitlements
+      properties:
+        com.apple.security.automation.apple-events: true
+    info:
+      path: Mac/Info.plist
+      properties:
+        LSUIElement: true
+        NSLocalNetworkUsageDescription: 同じLANのiPhoneから操作を受け取ります。
+        NSBonjourServices: ["_macremote._tcp"]
+        NSAppleEventsUsageDescription: 動画操作時にTVの再生位置と状態を確認し、再生を操作します。
+  Player:
+    type: app-extension
+    platform: macOS
+    sources: [Safari]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: jp.macremote.host.Player
+    entitlements:
+      path: Safari/Player.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+    info:
+      path: Safari/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.Safari.extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).Handler
+          SFSafariWebsiteAccess:
+            Level: Some
+            Allowed Domains: [www.youtube.com, www.netflix.com]
+            Include Secure Pages: true
+          SFSafariContentScript:
+            - Script: video.js
+  RemotePhone:
+    type: application
+    platform: iOS
+    sources: [Phone]
+    dependencies:
+      - package: RemoteCore
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: jp.macremote.phone
+      TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Phone/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSLocalNetworkUsageDescription: 同じLANの登録したMacを見つけて操作します。
+        NSBonjourServices: ["_macremote._tcp"]
+        NSCameraUsageDescription: Macに表示された登録用QRコードを読み取ります。
