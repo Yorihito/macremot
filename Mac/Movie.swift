@@ -3,6 +3,15 @@ import RemoteCore
 import SafariServices
 
 final class Movie {
+  static func trusted(_ id: String, prompt: Bool = false) -> Bool {
+    var options: [String: Any] = [
+      kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt
+    ]
+    if #available(macOS 27.3, *) {
+      options[kAXTrustedCheckOptionTargetBundleIdentifier as String] = id
+    }
+    return AXIsProcessTrustedWithOptions(options as CFDictionary)
+  }
   var permitted: () -> Bool = { false }
   private var track = ""
   private var observer: NSObjectProtocol?, generation = UUID(), target = "", site = "", last = 0.0
@@ -37,9 +46,15 @@ final class Movie {
       precise = p
       last = now
     }
+    let reject: (String) -> Void = { hint in
+      self.stop()
+      reply(.movie("", false, hint))
+    }
+    guard [safari, tv].contains(front) else { return reject("SafariかTVを前面にしてください") }
+    guard Self.trusted(front) else { return reject("Macで対象アプリのアクセシビリティ許可を確認してください") }
     let fail = {
       self.stop()
-      reply(.movie("", false, "動画を一度クリックして再確認してください"))
+      reply(.movie("", false, "動画を一度クリックしてください"))
     }
     if front == tv && (target == tv || action == .video) {
       guard tvFocused(), permitted() else { return fail() }
@@ -88,6 +103,8 @@ final class Movie {
       } else if result == "unsupported" {
         fine = false
         reply(.movie("TV", false, "位置指定不可・次の操作から10秒ボタンを使用"))
+      } else if (error?[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -1743 {
+        reject("Macのオートメーション設定でRemoteMacによるTVの操作を許可してください")
       } else if result == "ok" {
         reply(.movie("TV", fine, ""))
       } else {
@@ -133,14 +150,20 @@ final class Movie {
     }
     let info: [String: Any] = [
       "nonce": nonce, "expected": target, "delta": step, "precise": precise,
-      "toggle": action == .toggle, "until": Date().timeIntervalSince1970 * 1000 + 240,
+      "toggle": action == .toggle,
+      "until": Date().timeIntervalSince1970 * 1000 + (action == .video ? 1500 : 240),
     ]
     SFSafariApplication.dispatchMessage(
       withName: "control", toExtensionWithIdentifier: Bundle.main.bundleIdentifier! + ".Player",
       userInfo: info
-    ) { _ in }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
-      if self?.generation == gen { fail() }
+    ) { [weak self] error in
+      guard error != nil else { return }
+      DispatchQueue.main.async {
+        if self?.generation == gen { reject("Safariの機能拡張でPlayerを有効にしてください") }
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+      if self?.generation == gen { reject("Playerのサイト許可を確認し、動画ページを再読み込みしてください") }
     }
   }
   func attribute(_ e: AXUIElement, _ name: String) -> AnyObject? {

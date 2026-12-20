@@ -1,6 +1,8 @@
 import CoreImage.CIFilterBuiltins
 import Network
+import OSLog
 import RemoteCore
+import SafariServices
 import SwiftUI
 
 @main struct MacRemote: App {
@@ -19,12 +21,63 @@ final class HostModel: ObservableObject {
     }
   }
   @Published var qr: NSImage?
+  @Published var permissionNotice = ""
+  func refreshPermission() {
+    let granted = CGPreflightPostEventAccess()
+    if granted {
+      permissionNotice = "イベント送信は許可されています"
+    } else if #available(macOS 27.3, *) {
+      permissionNotice =
+        "未許可です。確認画面が出ない場合は「プライバシーとセキュリティ」→「System & App Protection Override」→「＋」→「RemoteMac」を確認してください。"
+    } else {
+      permissionNotice = "未許可です。「プライバシーとセキュリティ」→「アクセシビリティ」でRemoteMacを確認してください。"
+    }
+    status()
+  }
   @Published var pendingName = ""
   @Published var connected = ""
   @Published var devices: [String: String] = Vault.read("devices") ?? [:]
   @Published var paths: [String: String] =
     UserDefaults.standard.dictionary(forKey: "favorites") as? [String: String] ?? [:]
   { didSet { UserDefaults.standard.set(paths, forKey: "favorites") } }
+  @Published var videoAccess = ""
+  @Published var playerStatus = ""
+  private var extensionID: String { Bundle.main.bundleIdentifier! + ".Player" }
+  func checkVideoAccess(prompt: Bool = false) {
+    let safari = Movie.trusted("com.apple.Safari")
+    let tv = Movie.trusted("com.apple.TV")
+    videoAccess = "アクセシビリティ（Safari：\(safari ? "許可済み" : "未許可")、TV：\(tv ? "許可済み" : "未許可")）"
+    if prompt { videoAccess += "　確認時刻 " + Date().formatted(date: .omitted, time: .standard) }
+    if prompt && (!safari || !tv) {
+      if let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+        ["com.apple.Safari", "com.apple.TV"].contains(id), !Movie.trusted(id)
+      {
+        _ = Movie.trusted(id, prompt: true)
+      } else {
+        videoAccess += " 対象アプリを前面にして確認してください。"
+      }
+    }
+    playerStatus = "Safari拡張 Player を確認中…"
+    SFSafariExtensionManager.getStateOfSafariExtension(withIdentifier: extensionID) {
+      [weak self] state, _ in
+      guard let self else { return }
+      self.playerStatus =
+        state.map { $0.isEnabled ? "Safari拡張 Player：有効" : "Safari拡張 Player：無効" }
+        ?? "Safari拡張 Player：登録を確認できません"
+      #if DEBUG
+        self.diagnostic.notice(
+          "\(self.videoAccess,privacy:.public) \(self.playerStatus,privacy:.public)")
+      #endif
+    }
+  }
+  func openPlayerSettings() {
+    SFSafariApplication.showPreferencesForExtension(withIdentifier: extensionID) {
+      [weak self] error in
+      if error != nil {
+        DispatchQueue.main.async { self?.playerStatus = "Safariの設定 → 機能拡張でPlayerを確認してください。" }
+      }
+    }
+  }
   @Published var videoEnabled = UserDefaults.standard.bool(forKey: "videos") {
     didSet {
       UserDefaults.standard.set(videoEnabled, forKey: "videos")
@@ -69,6 +122,7 @@ final class HostModel: ObservableObject {
       message = "キーチェーンの鍵を確認してください"
       return
     }
+    if videoEnabled { checkVideoAccess() }
     pin = hash
     do {
       let l = try NWListener(using: parameters(identity: id))
@@ -82,11 +136,27 @@ final class HostModel: ObservableObject {
     } catch { message = error.localizedDescription }
     Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.check() }
   }
+  #if DEBUG
+    private let diagnostic = Logger(subsystem: "jp.macremote.host", category: "InputStatus")
+    private var lastState = ""
+    private var received = 0, moves = 0, taps = 0
+    private func reportState() {
+      let state =
+        "connected=\(active != nil) paused=\(paused) unlocked=\(unlocked) eventAccess=\(CGPreflightPostEventAccess()) inputs=\(received) moves=\(moves) clicks=\(taps)"
+      guard lastState != state else { return }
+      lastState = state
+      diagnostic.notice("\(state,privacy:.public)")
+    }
+  #endif
   func check() {
+    #if DEBUG
+      reportState()
+    #endif
     if invitation.expired(at: now) && (qr != nil || pending != nil) { cancelPair() }
     for link in links where now - link.seen > (link === active ? 2 : link === pending ? 90 : 8) {
       link.close()
     }
+    if !permissionNotice.isEmpty && CGPreflightPostEventAccess() { permissionNotice = "" }
     if active != nil {
       if !allowed { reset() }
       status()
@@ -152,6 +222,13 @@ final class HostModel: ObservableObject {
       guard devices[key] != nil, !blocked.contains(key), active == nil else { return link.close() }
       connect(link, key)
     case .input(let n, let a) where link === active:
+      #if DEBUG
+        if let a {
+          received += 1
+          if case .move = a { moves += 1 }
+          if a == .left || a == .right { taps += 1 }
+        }
+      #endif
       if !allowed {
         reset()
         if !gate.accept(n, nil, authenticated: true, allowed: true, sink: { _ in }) { link.close() }
@@ -260,8 +337,24 @@ struct Menu: View {
         if !CGPreflightPostEventAccess() {
           Button("マウス操作のイベント送信を許可") {
             CGRequestPostEventAccess()
-            host.objectWillChange.send()
+            host.refreshPermission()
           }
+        }
+        if #available(macOS 27.3, *), !CGPreflightPostEventAccess() {
+          Text("通常の許可で操作できない場合のみ、Mac全体とすべてのアプリの制御を許可できます。すべてのデータにアクセスできる強い権限です。").font(.caption)
+          Button("Mac全体の操作許可をリクエスト") {
+            let options: [String: Any] = [
+              kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true,
+              kAXTrustedCheckOptionTargetBundleIdentifier as String:
+                kAXTrustedCheckTargetAllApplications,
+            ]
+            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+            host.refreshPermission()
+          }
+        }
+        if !host.permissionNotice.isEmpty {
+          Text(host.permissionNotice).font(.callout).fixedSize(horizontal: false, vertical: true)
+          Button("許可状態を再確認") { host.refreshPermission() }
         }
         Toggle("操作を一時停止", isOn: $host.paused)
         if !host.connected.isEmpty { Button("強制切断") { host.disconnect() } }
@@ -291,10 +384,14 @@ struct Menu: View {
         Divider()
         Toggle("動画連携", isOn: $host.videoEnabled)
         if host.videoEnabled {
-          Text("動画にはアクセシビリティの許可が必要です。TVはオートメーション、Safariは拡張も有効にしてください。").font(.caption)
-          Button("アクセシビリティを確認") {
-            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-          }
+          VStack(alignment: .leading, spacing: 6) {
+            Text(host.videoAccess)
+            Button("アクセシビリティを確認") { host.checkVideoAccess(prompt: true) }
+            Text(host.playerStatus)
+            Button("Safariの機能拡張設定を開く") { host.openPlayerSettings() }
+            Text("TVのオートメーションは初回の動画操作時に確認します。")
+          }.font(.callout).fixedSize(horizontal: false, vertical: true)
+            .onAppear { host.checkVideoAccess() }
         }
         Divider()
         Button("お気に入りに追加") { host.add() }

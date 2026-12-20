@@ -119,6 +119,56 @@ public struct Jog {
     remainder = 0
   }
 }
+
+// Poll only while the video screen is waiting for a target. A retry
+// always probes the foreground player and never replays a user action.
+public struct VideoDiscovery {
+  public init() {}
+  public private(set) var watching = false
+  private var nextCheck = 0.0
+  public mutating func start() {
+    watching = true
+    nextCheck = 0
+  }
+  public mutating func stop() { watching = false }
+  public mutating func poll(
+    at now: Double, online: Bool, hasTarget: Bool,
+    requests: inout JogRequests
+  ) -> Action? {
+    guard watching, online, !hasTarget, now >= nextCheck,
+      requests.begin(.video, at: now)
+    else { return nil }
+    nextCheck = now + 0.9
+    return .video
+  }
+}
+
+// Only one video command may be outstanding. Never queue extra key presses.
+public struct JogRequests {
+  public init() {}
+  private var pending: Action?
+  private var sentAt = -Double.infinity
+  private var lastStep = -Double.infinity
+  public mutating func begin(_ action: Action, at time: Double) -> Bool {
+    guard pending == nil else { return false }
+    switch action {
+    case .step(let direction, _):
+      guard abs(Double(direction)) == 1, time - lastStep >= 0.10 else { return false }
+      lastStep = time
+    case .video, .toggle: break
+    default: return false
+    }
+    pending = action
+    sentAt = time
+    return true
+  }
+  public mutating func finish(accepted: Bool) -> Bool {
+    defer { pending = nil }
+    if case .step = pending { return accepted }
+    return false
+  }
+  public func expired(at time: Double) -> Bool { pending != nil && time - sentAt > 2.5 }
+}
 public struct Clicks {
   public init() {}
   private var last: Double = -.infinity, point = CGPoint.zero

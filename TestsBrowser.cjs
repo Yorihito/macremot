@@ -67,3 +67,24 @@ test('A different focused control, an ad and a live stream block input',async()=
  assert.equal(await run(id,1),'')
  assert.equal(video.paused,false)
 })
+test('YouTube ten-second action requests one shortcut and no additional DOM seek',async()=>{
+ const {video,select,run}=player('www.youtube.com')
+ select()
+ const id=(await run()).split('|')[1]
+ assert.equal(await run(id,1,false),'YouTube|'+id+'|l')
+ assert.equal(await run(id,-1,false),'YouTube|'+id+'|j')
+ assert.equal(video.currentTime,40)
+ assert.equal(video.paused,false)
+})
+test('Automatic checks discover the selected player without playback or seeking',async()=>{
+ for(const host of ['www.youtube.com','www.netflix.com']){
+   const {video,select,run}=player(host)
+   assert.equal(await run(),'')
+   select()
+   const response=await run()
+   assert.ok(response.endsWith('|'))
+   assert.equal(await run(),response)
+   assert.equal(video.paused,false)
+   assert.equal(video.currentTime,40)
+ }
+})

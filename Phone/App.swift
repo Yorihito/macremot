@@ -26,7 +26,7 @@ struct Home: View {
     theme == .dark
       ? Color(red: 0.66, green: 0.85, blue: 1) : Color(red: 0.08, green: 0.36, blue: 0.62)
   }
-  func refresh() { if tab == 1 { c.send(.video) } else if tab == 2 { c.send(.apps) } }
+  func refresh() { if tab == 1 { c.startVideo() } else if tab == 2 { c.send(.apps) } }
   var body: some View {
     VStack(spacing: 12) {
       HStack {
@@ -45,21 +45,28 @@ struct Home: View {
       }.id(c.epoch).disabled(!c.online).overlay {
         if !c.online {
           VStack(spacing: 14) {
-            Text(c.notice).font(.callout)
-            Button("登録用QRを読む") {
-              AVCaptureDevice.requestAccess(for: .video) { ok in
-                DispatchQueue.main.async {
-                  if ok && DataScannerViewController.isSupported
-                    && DataScannerViewController.isAvailable
-                  {
-                    scanning = true
-                  } else {
-                    c.notice = "カメラの許可と対応機種を確認してください"
+            if c.authenticated {
+              Label("接続済み・操作待ち", systemImage: "checkmark.circle").font(.headline)
+            }
+            Text(c.notice).font(.callout).multilineTextAlignment(.center)
+            if !c.authenticated {
+              Button("登録用QRを読む") {
+                AVCaptureDevice.requestAccess(for: .video) { ok in
+                  DispatchQueue.main.async {
+                    if ok && DataScannerViewController.isSupported
+                      && DataScannerViewController.isAvailable
+                    {
+                      scanning = true
+                    } else {
+                      c.notice = "カメラの許可と対応機種を確認してください"
+                    }
                   }
                 }
-              }
-            }.buttonStyle(.borderedProminent).foregroundStyle(theme == .dark ? Color.black : .white)
-          }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+              }.buttonStyle(.borderedProminent).foregroundStyle(
+                theme == .dark ? Color.black : .white)
+            }
+          }.padding().frame(maxWidth: 320).background(
+            .regularMaterial, in: RoundedRectangle(cornerRadius: 20))
         }
       }
       HStack {
@@ -126,7 +133,10 @@ struct Home: View {
 struct Dial: View {
   @EnvironmentObject var c: Client
   let back: () -> Void
+  @AppStorage("dialSize") var dialSize = 232
+  @AppStorage("coarseTicks") var coarseTicks = 8
   @AppStorage("ticks") var ticks = 24
+  var marks: Int { fine ? ticks : coarseTicks }
   @State var precise = true
   @State var jog = Jog()
   @State var rotating = false
@@ -134,38 +144,52 @@ struct Dial: View {
   @State var total = 0
   @State var index = 0
   var fine: Bool { c.fine && precise }
-  var unit: String { fine ? c.movie == "YouTube" ? "コマ" : "秒" : "秒" }
+  @State var inputUnit = ""
+  var unit: String { fine && c.movie == "YouTube" ? "コマ" : "秒" }
+  func skipButton(_ direction: Int) -> some View {
+    Button {
+      guard !rotating, c.online, !c.movie.isEmpty else { return }
+      guard c.videoCommand(.step(direction, false)) else { return }
+      total = direction * 10
+      inputUnit = "秒"
+    } label: {
+      Image(systemName: direction < 0 ? "gobackward.10" : "goforward.10")
+        .font(.title2).frame(width: 52, height: 52).contentShape(Rectangle())
+    }.disabled(rotating).accessibilityLabel(direction < 0 ? "10秒戻る" : "10秒進む")
+  }
   func turn(_ n: Int) {
     guard !interrupted, n != 0, c.online, !c.movie.isEmpty else { return }
-    let amount = (!fine && c.movie != "TV") || c.movie == "YouTube" ? n.signum() : n
-    c.send(.step(amount, fine))
-    feel(.soft)
+    let amount = n.signum()
+    guard c.videoCommand(.step(amount, fine)) else { return }
+    inputUnit = unit
     total += amount * (fine ? 1 : 10)
-    index += n
+    index += amount
   }
   var body: some View {
-    VStack(spacing: 14) {
+    VStack(spacing: 10) {
       Spacer()
       if c.movie.isEmpty {
-        Text(c.hint.isEmpty ? "再生対象を確認中" : c.hint)
-        Button("再確認") { c.send(.video) }.frame(minHeight: 44)
+        ProgressView("動画を自動検出中")
+        if !c.hint.isEmpty { Text(c.hint).multilineTextAlignment(.center).font(.callout) }
         Button("パッドに戻る", action: back).frame(minHeight: 44)
+        Spacer()
       } else {
         Text(c.movie).font(.title.bold())
-        Text("1目盛り ＝ \(fine ? 1 : 10)\(unit)")
-        Text("入力量  \(total>0 ? "+" : "")\(total)\(unit)").font(.title2.monospacedDigit())
+        Text(fine ? "1目盛り ＝ 1\(unit)" : "1目盛り ＝ 10秒")
+        Text("入力量  \(total>0 ? "+" : "")\(total)\(inputUnit.isEmpty ? unit : inputUnit)").font(
+          .title2.monospacedDigit())
         if !c.hint.isEmpty { Text(c.hint).font(.caption) }
-        Spacer()
+        Spacer(minLength: 8)
         GeometryReader { g in
           let d = g.size.width
           ZStack {
             Circle().stroke(Color.secondary.opacity(0.14), lineWidth: d * 0.21).padding(d * 0.11)
-            ForEach(0..<ticks, id: \.self) { i in
-              let active = (index % ticks + ticks) % ticks == i
+            ForEach(0..<marks, id: \.self) { i in
+              let active = (index % marks + marks) % marks == i
               Capsule().fill(active ? Color(red: 0.43, green: 0.73, blue: 1) : Color.secondary)
                 .frame(width: active ? 4 : 2, height: active ? 30 : i % 3 == 0 ? 22 : 13).offset(
                   y: -d * 0.405
-                ).rotationEffect(.degrees(Double(i) * 360 / Double(ticks)))
+                ).rotationEffect(.degrees(Double(i) * 360 / Double(marks)))
             }
             Circle().fill(.clear).contentShape(Circle()).gesture(
               DragGesture(minimumDistance: 0).onChanged { v in
@@ -179,9 +203,10 @@ struct Dial: View {
                 }
                 if !rotating {
                   rotating = true
+                  inputUnit = unit
                   total = 0
                 }
-                turn(jog.turn(atan2(y, x), ticks: ticks))
+                turn(jog.turn(atan2(y, x), ticks: marks))
               }.onEnded { _ in
                 jog.stop()
                 rotating = false
@@ -192,31 +217,46 @@ struct Dial: View {
               turn($0 == .increment ? 1 : -1)
             }
             Button {
-              c.send(.toggle)
+              c.videoCommand(.toggle)
             } label: {
               Image(systemName: "playpause.fill").font(.largeTitle).frame(
                 width: d * 0.48, height: d * 0.48
               ).contentShape(Circle())
             }.accessibilityLabel("再生または一時停止").disabled(rotating)
           }
-        }.aspectRatio(1, contentMode: .fit)
-        if c.fine {
-          Picker("単位", selection: $precise) {
-            Text("精密").tag(true)
-            Text("10秒").tag(false)
-          }.pickerStyle(.segmented).frame(maxWidth: 240, minHeight: 44).disabled(rotating).onChange(
-            of: precise
-          ) { total = 0 }
+        }.aspectRatio(1, contentMode: .fit).frame(
+          maxWidth: CGFloat(dialSize), maxHeight: CGFloat(dialSize))
+        HStack {
+          skipButton(-1)
+          if c.fine {
+            Picker("単位", selection: $precise) {
+              Text(c.movie == "YouTube" ? "1コマ" : "1秒").tag(true)
+              Text("10秒").tag(false)
+            }.pickerStyle(.segmented).frame(maxWidth: 240, minHeight: 44).disabled(rotating)
+              .onChange(
+                of: precise
+              ) {
+                total = 0
+                index = 0
+                inputUnit = ""
+                jog.stop()
+              }
+          } else {
+            Text("10秒").frame(maxWidth: .infinity)
+          }
+          skipButton(1)
         }
       }
-      Spacer().frame(height: 16)
-    }.frame(maxWidth: .infinity).onChange(of: c.movie) {
+      Spacer().frame(height: 0)
+    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).onChange(of: c.movie) {
       rotating = false
       interrupted = false
       jog.stop()
+      inputUnit = ""
       total = 0
     }.onChange(of: c.fine) {
       if rotating { interrupted = true }
+      inputUnit = ""
       total = 0
       jog.stop()
     }
@@ -284,6 +324,8 @@ struct Preferences: View {
   @AppStorage("invert") var invert = false
   @AppStorage("ring") var ring = 48
   @AppStorage("feedback") var feedback = 2
+  @AppStorage("dialSize") var dialSize = 232
+  @AppStorage("coarseTicks") var coarseTicks = 8
   @AppStorage("ticks") var ticks = 24
   var body: some View {
     NavigationStack {
@@ -310,7 +352,11 @@ struct Preferences: View {
           Button("右クリックを試す") { feel(.heavy) }
           Button("目盛りを試す") { feel(.soft) }
         }
-        Stepper("1周 \(ticks) 目盛り", value: $ticks, in: 12...48, step: 6)
+        Section("ジョグダイヤル") {
+          Stepper("直径 \(dialSize) pt", value: $dialSize, in: 184...328, step: 16)
+          Stepper("精密　1周 \(ticks) 目盛り", value: $ticks, in: 12...48, step: 6)
+          Stepper("10秒　1周 \(coarseTicks) 目盛り", value: $coarseTicks, in: 4...24, step: 2)
+        }
       }.navigationTitle("設定").toolbar { Button("完了") { dismiss() } }
     }
   }

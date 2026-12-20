@@ -110,6 +110,71 @@ final class RemoteTests: XCTestCase {
         g.accept(1, .right, authenticated: registered, allowed: permitted) { _ in XCTFail() })
     }
   }
+  func testAutomaticVideoDetection() {
+    var discovery = VideoDiscovery()
+    var requests = JogRequests()
+    func poll(_ t: Double, online: Bool = true, found: Bool = false) -> Action? {
+      discovery.poll(at: t, online: online, hasTarget: found, requests: &requests)
+    }
+    XCTAssertNil(poll(0))
+    discovery.start()
+    XCTAssertEqual(poll(0), .video)
+    XCTAssertNil(poll(1))  // still waiting for Safari
+    XCTAssertFalse(requests.finish(accepted: false))
+    XCTAssertEqual(poll(1.5), .video)
+    XCTAssertFalse(requests.finish(accepted: true))
+    XCTAssertNil(poll(2))
+    XCTAssertNil(poll(3, found: true))
+    XCTAssertTrue(requests.begin(.step(1, false), at: 4))
+    XCTAssertFalse(requests.finish(accepted: false))
+    XCTAssertEqual(poll(5), .video)  // lost focus; the seek must not be replayed
+    XCTAssertFalse(requests.finish(accepted: true))
+    XCTAssertNil(poll(6, online: false))
+    discovery.stop()
+    XCTAssertNil(poll(7))
+  }
+  func testContinuousTenSecondStepsAndReverse() {
+    var jog = Jog()
+    var requests = JogRequests()
+    var actions = [Action]()
+    var haptics = 0
+    for (i, degrees) in [0, 46, 91, 136, 134, 89, 44].enumerated() {
+      let n = jog.turn(Double(degrees) * .pi / 180, ticks: 8)
+      if n == 0 { continue }
+      let action = Action.step(n.signum(), false)
+      XCTAssertTrue(requests.begin(action, at: Double(i) * 0.2))
+      actions.append(action)
+      if requests.finish(accepted: true) { haptics += 1 }
+    }
+    XCTAssertEqual(
+      actions,
+      [.step(1, false), .step(1, false), .step(1, false), .step(-1, false), .step(-1, false)])
+    XCTAssertEqual(haptics, 5)
+    jog.stop()
+    XCTAssertEqual(jog.turn(.pi, ticks: 8), 0)
+  }
+  func testNoExtraHapticOrQueuedSeek() {
+    var q = JogRequests()
+    XCTAssertFalse(q.begin(.step(4, false), at: 0))
+    XCTAssertTrue(q.begin(.step(1, false), at: 0))
+    XCTAssertFalse(q.begin(.step(1, false), at: 0.2))
+    XCTAssertTrue(q.finish(accepted: true))
+    XCTAssertFalse(q.finish(accepted: true))
+    XCTAssertTrue(q.begin(.step(-1, false), at: 0.3))
+    XCTAssertFalse(q.finish(accepted: false))
+    XCTAssertFalse(q.begin(.step(1, false), at: 0.31))
+    XCTAssertTrue(q.begin(.toggle, at: 0.45))
+    XCTAssertTrue(q.expired(at: 3))
+    XCTAssertFalse(q.finish(accepted: true))
+  }
+  func testFullTurnAndFrameMode() {
+    for ticks in [8, 24] {
+      var jog = Jog()
+      XCTAssertEqual(
+        (0...361).map { jog.turn(Double($0) * .pi / 180, ticks: ticks) }.reduce(0, +), ticks)
+    }
+  }
+
   func testJog() {
     var jog = Jog()
     func degrees(_ value: Double) -> Int { jog.turn(value * .pi / 180, ticks: 24) }

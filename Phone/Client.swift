@@ -4,11 +4,26 @@ import SwiftUI
 
 final class Client: ObservableObject {
   @Published var online = false
+  @Published private(set) var authenticated = false
   @Published var name = "Mac Remote"
   @Published var notice = "Macを登録してください"
   @Published var epoch = 0
   @Published var items = [Item]()
   @Published var sound = Sound()
+  private var requests = JogRequests()
+  private var discovery = VideoDiscovery()
+  func startVideo() {
+    guard active, online else { return }
+    discovery.start()
+    checkPlayer()
+  }
+  private func checkPlayer() {
+    if let probe = discovery.poll(
+      at: now, online: online && active, hasTarget: !movie.isEmpty, requests: &requests)
+    {
+      send(probe)
+    }
+  }
   @Published var movie = ""
   @Published var fine = false
   @Published var hint = ""
@@ -73,7 +88,10 @@ final class Client: ObservableObject {
     l.closed = { [weak self, weak l] in
       guard let self, self.link === l else { return }
       self.link = nil
+      self.authenticated = false
       self.online = false
+      self.discovery.stop()
+      self.requests = JogRequests()
       self.movie = ""
       self.items = []
       self.sound = Sound()
@@ -102,8 +120,11 @@ final class Client: ObservableObject {
         self.registering = false
       case .status(let name, let ok):
         self.name = name
-        self.notice = ok ? "" : "Macの操作許可・停止を確認"
+        self.authenticated = true
+        self.notice = ok ? "" : "Macのメニューバーで「マウス操作のイベント送信を許可」を押し、「操作を一時停止」をオフにしてください。"
         if self.online != ok {
+          self.discovery.stop()
+          self.requests = JogRequests()
           self.online = ok
           self.delta = nil
           self.epoch += 1
@@ -114,9 +135,14 @@ final class Client: ObservableObject {
         self.sound = sound
       case .sound(let s): self.sound = s
       case .movie(let title, let fine, let hint):
+        guard self.discovery.watching, self.online else { return }
+        if self.requests.finish(accepted: self.online && !title.isEmpty && hint.isEmpty) {
+          feel(.soft)
+        }
         self.movie = title
         self.fine = fine
-        self.hint = hint
+        // Older RemoteMac versions still refer to the removed retry button.
+        self.hint = hint.replacingOccurrences(of: "して再確認してください", with: "してください")
       default: l?.close()
       }
     }
@@ -131,11 +157,20 @@ final class Client: ObservableObject {
       notice = "登録期限が切れました"
       return
     }
+    if requests.expired(at: now) {
+      requests = JogRequests()
+      send(.reset)
+      movie = ""
+      fine = false
+      hint = "応答を待っています"
+      epoch += 1
+    }
     guard let link else { return connect() }
     if now - link.seen > (registering ? 95 : 3) {
       link.close()
     } else if !registering && link.connection.state == .ready {
       write(nil)
+      checkPlayer()
     }
   }
   func write(_ a: Action?) {
@@ -147,6 +182,12 @@ final class Client: ObservableObject {
       delta = nil
       if online { write(a) }
     }
+  }
+  @discardableResult
+  func videoCommand(_ a: Action) -> Bool {
+    guard online, requests.begin(a, at: now) else { return false }
+    send(a)
+    return true
   }
   func send(_ a: Action) {
     guard online else { return }
@@ -162,6 +203,8 @@ final class Client: ObservableObject {
     }
   }
   func reset() {
+    discovery.stop()
+    requests = JogRequests()
     delta = nil
     send(.reset)
     epoch += 1
